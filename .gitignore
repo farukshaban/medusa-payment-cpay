@@ -3,3 +3,6 @@ dist/
 .env
 .env.*
 *.log
+
+# Claude Flow (local agent session state — not project code)
+.claude-flow/

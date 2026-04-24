@@ -160,6 +160,81 @@ describe("cPay ReturnCheckSum — Spec Example (17 params, swapped first two)", 
     )
     expect(result.valid).toBe(false)
   })
+
+  test("rejects an unexpected parameter name in the header", () => {
+    // Header declares BogusField (not in the allowlist) with length 0
+    const badHeader =
+      "09PaymentFailURL,PaymentOKURL,AmountToPay,AmountCurrency,PayToMerchant,Details1,Details2,MerchantName,BogusField,018016003003010008003014000"
+    const paramsWithBogus = {
+      ...responseParams,
+      BogusField: "",
+    }
+    const result = validateReturnChecksum(
+      paramsWithBogus,
+      badHeader,
+      expectedReturnChecksum,
+      checksumKey
+    )
+    expect(result.valid).toBe(false)
+    expect(result.error).toMatch(/unexpected parameter/i)
+    expect(result.error).toMatch(/BogusField/)
+  })
+
+  test("rejects when a required parameter is missing from the header", () => {
+    // Header omits AmountToPay — all remaining params are allowlisted but
+    // the required-set check must still reject.
+    const badHeader =
+      "07PaymentFailURL,PaymentOKURL,AmountCurrency,PayToMerchant,Details1,Details2,MerchantName,018016003010008003014"
+    // Provide everything the header declares so earlier guards pass
+    const paramsMinusAmount: Record<string, string> = {
+      PaymentFailURL: "www.FailUrl.com.mk",
+      PaymentOKURL: "www.OKUrl.com.mk",
+      AmountCurrency: "MKD",
+      PayToMerchant: "1234567890",
+      Details1: "Detali 1",
+      Details2: "123",
+      MerchantName: "ImeNaTrgovecot",
+    }
+    const result = validateReturnChecksum(
+      paramsMinusAmount,
+      badHeader,
+      expectedReturnChecksum,
+      checksumKey
+    )
+    expect(result.valid).toBe(false)
+    expect(result.error).toMatch(/missing required parameter/i)
+    expect(result.error).toMatch(/AmountToPay/)
+  })
+
+  test("rejects when a declared parameter is missing from the response", () => {
+    // Use the valid 17-param header but drop cPayPaymentRef from the
+    // response. The hasOwnProperty check must reject.
+    const { cPayPaymentRef, ...paramsMissingRef } = responseParams
+    void cPayPaymentRef
+    const result = validateReturnChecksum(
+      paramsMissingRef,
+      returnChecksumHeader,
+      expectedReturnChecksum,
+      checksumKey
+    )
+    expect(result.valid).toBe(false)
+    expect(result.error).toMatch(/missing parameter declared in header/i)
+    expect(result.error).toMatch(/cPayPaymentRef/)
+  })
+
+  test("still rejects on checksum mismatch after all guards pass", () => {
+    // Allowlist OK, required set OK, response complete, lengths match,
+    // but the checksum itself is wrong. Regression: the new guards must
+    // not bypass the MD5 comparison.
+    const result = validateReturnChecksum(
+      responseParams,
+      returnChecksumHeader,
+      "00000000000000000000000000000000",
+      checksumKey
+    )
+    expect(result.valid).toBe(false)
+    expect(result.error).toMatch(/Checksum mismatch/i)
+  })
 })
 
 describe("parseChecksumHeader", () => {

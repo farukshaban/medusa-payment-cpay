@@ -92,6 +92,8 @@ your-medusa-project/src/
     types.ts      <- src/types.ts
   api/webhooks/cpay/
     route.ts      <- src/webhook.ts (rename to route.ts)
+  subscribers/
+    cpay-auto-capture.ts  <- src/subscribers/cpay-auto-capture.ts  (new in v1.1.0)
 ```
 
 Then register with a local path:
@@ -198,6 +200,19 @@ export const paymentInfoMap = {
 export const isCPay = (providerId?: string) => providerId?.startsWith("pp_cpay")
 ```
 
+### `expected_amount` contract
+
+When the storefront initiates a cPay session, it **must** stamp `session.data.expected_amount` equal to the current cart total (in the same minor-unit representation the payment module uses). The webhook's amount-tampering guard compares `expected_amount` to the `AmountToPay` echoed back by cPay — without it, the guard cannot function and every cPay payment will be refused.
+
+```ts
+await sdk.store.payment.initiatePaymentSession(cart, {
+  provider_id: "pp_cpay_cpay",
+  data: { expected_amount: cart.total },
+})
+```
+
+This contract was optional in v1.0.x and is mandatory from v1.1.0 onward.
+
 ## Advanced: Using exports
 
 The package exports utilities for custom integrations:
@@ -228,6 +243,47 @@ CheckSum    = MD5(UTF-8(InputString))   // 32-char uppercase hex
 - **Validation is mandatory** -- without it, attackers could fake payments
 
 Unit tests verify against both official examples from the specification.
+
+## Security-Critical Webhook Behaviours
+
+The webhook is intentionally strict. Every guard below exists because a specific attack or money-loss scenario was found during security review. **Adopters must not remove or weaken any of these** — each one is the only line of defence for the scenario described.
+
+1. **3-identifier check on `status=ok`.** If cPay returns `status=ok` but any of `resource_id`, `Details2`, or `cPayPaymentRef` is missing, the webhook rejects the callback.
+   *Attack if removed:* The webhook authorises a payment with no way to correlate it back to a cart, producing "money taken, no order" states that are invisible to both merchant and customer.
+
+2. **`expected_amount` mandatory presence.** Sessions without a pre-stamped `expected_amount` are refused at webhook time.
+   *Attack if removed:* With a leaked checksum key, an attacker can authorise a 1 MKD charge for a 10,000 MKD cart because nothing anchors the expected amount before redirect.
+
+3. **`expected_amount === AmountToPay` match.** The amount echoed back by cPay must equal the amount the session was created with.
+   *Attack if removed:* An attacker replays or tampers with the return redirect to swap the amount, under-paying the cart while the order still completes.
+
+4. **Idempotency on `cPayPaymentRef`.** Duplicate PUSHes for the same payment reference are treated as no-ops.
+   *Attack if removed:* A replayed PUSH double-authorises the payment, corrupting order state and — depending on downstream logic — double-capturing funds.
+
+5. **`updatePaymentSession` failure → fail redirect (never success).** If persisting the authorised session fails, the customer is sent to the fail page.
+   *Attack if removed:* The customer sees a success screen and believes the order is placed, but the session is not persisted — a silent failure that causes refund disputes.
+
+6. **GET handler removed — POST-only.** The webhook endpoint only accepts POST. cPay's merchant configuration should set both the PUSH and browser-redirect URLs to POST.
+   *Attack if removed:* Checksum, `AmountToPay`, `cPayPaymentRef`, and other sensitive payment params leak into proxy, CDN, and server access logs via the query string — usable for offline checksum analysis or replay.
+
+## Auto-Capture Subscriber
+
+**Why it's needed.** cPay's default transaction type is **one-step purchase**: money is debited from the cardholder at the gateway as soon as the card is submitted. Medusa v2's `cart.complete()` workflow, however, only marks the payment as `authorized` — it never issues a capture. Without a subscriber, every successful cPay order sits in `payment_status=authorized` forever while the funds are already settled with the merchant. Reconciliation, refunds, and accounting all break.
+
+**What it does.** The subscriber listens to `order.placed` and calls `capturePayment` for any payment whose `provider_id` starts with `pp_cpay_`. It is a strict no-op for every other provider — COD, manual, and any future provider are untouched.
+
+**Where it lives.** The file ships in this package at `src/subscribers/cpay-auto-capture.ts`. Medusa v2 subscribers must live inside the adopter's own project, so copy it alongside the provider and webhook:
+
+```
+src/
+  modules/cpay/           # copied from this package
+  api/webhooks/cpay/
+    route.ts              # copied from this package
+  subscribers/
+    cpay-auto-capture.ts  # copied from this package  ← new in v1.1.0
+```
+
+After copying, the subscriber is auto-loaded by Medusa on the next boot — no registration required.
 
 ## Testing
 

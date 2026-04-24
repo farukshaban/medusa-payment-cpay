@@ -166,16 +166,105 @@ export function parseChecksumHeader(header: string): {
  * @param checksumKey - The merchant's checksum authentication key
  * @returns Validation result with error details if invalid
  */
+// Allowlist of parameter names that MAY appear in a ReturnCheckSumHeader.
+// Every name in the supplied header must exist here; any unexpected name
+// is rejected so an attacker can't coerce the validator into hashing an
+// arbitrary attribute the server happens to echo back (e.g. by crafting
+// a header that includes attacker-controlled fields with zero lengths).
+//
+// Derived from cPay spec v2.6.8 Appendix A — Return CheckSum section.
+const ALLOWED_RETURN_PARAM_NAMES = new Set([
+  "PaymentOKURL",
+  "PaymentFailURL",
+  "AmountToPay",
+  "AmountCurrency",
+  "PayToMerchant",
+  "MerchantName",
+  "Details1",
+  "Details2",
+  "Fee",
+  "CRef",
+  "TransactionType",
+  "Installment",
+  "RPRef",
+  "OriginalAmount",
+  "OriginalCurrency",
+  "FirstName",
+  "LastName",
+  "Address",
+  "City",
+  "Zip",
+  "Country",
+  "Telephone",
+  "Email",
+  "cPayPaymentRef",
+])
+
+// Params that MUST be present for a ReturnCheckSum to be trusted. If cPay
+// ever omits one of these, the response is unsigned for the fields we
+// actually rely on for fraud detection — reject.
+const REQUIRED_RETURN_PARAM_NAMES = [
+  "AmountToPay",
+  "AmountCurrency",
+  "PayToMerchant",
+  "MerchantName",
+  "Details1",
+  "Details2",
+  "PaymentOKURL",
+  "PaymentFailURL",
+]
+
 export function validateReturnChecksum(
   responseParams: Record<string, string>,
   returnChecksumHeader: string,
   returnChecksum: string,
   checksumKey: string
 ): { valid: boolean; error?: string } {
+  // Rejection conditions (in order): (1) unexpected param name in header,
+  // (2) required param missing from header, (3) header-declared param
+  // missing from the response body, (4) per-param length mismatch,
+  // (5) final MD5 checksum mismatch.
   try {
     const { paramNames, lengths } = parseChecksumHeader(returnChecksumHeader)
 
-    // Verify value lengths match header declaration (integrity check)
+    // Reject any name the merchant didn't opt-in to. Without this, an
+    // attacker could ship a header declaring some unknown field with
+    // length 0 and still pass validation because responseParams[name]
+    // would be `undefined` → coerced to `""` → accepted as "valid".
+    for (const name of paramNames) {
+      if (!ALLOWED_RETURN_PARAM_NAMES.has(name)) {
+        return {
+          valid: false,
+          error: `ReturnCheckSumHeader contains unexpected parameter: ${name}`,
+        }
+      }
+    }
+
+    // Every security-critical field must actually be present and non-empty.
+    for (const required of REQUIRED_RETURN_PARAM_NAMES) {
+      if (!paramNames.includes(required)) {
+        return {
+          valid: false,
+          error: `ReturnCheckSumHeader missing required parameter: ${required}`,
+        }
+      }
+    }
+
+    // Verify every name declared in the header exists verbatim in the
+    // response — no more coercing missing → "". A missing param here
+    // means cPay didn't sign that field → we refuse to sign it either.
+    for (const name of paramNames) {
+      if (!Object.prototype.hasOwnProperty.call(responseParams, name)) {
+        return {
+          valid: false,
+          error: `Response missing parameter declared in header: ${name}`,
+        }
+      }
+    }
+
+    // Verify value lengths match header declaration (integrity check).
+    // The hasOwnProperty check above already guaranteed presence; the
+    // `?? ""` here is a defensive fallback only.
     for (let i = 0; i < paramNames.length; i++) {
       const value = responseParams[paramNames[i]] ?? ""
       const actualLength = Array.from(value).length

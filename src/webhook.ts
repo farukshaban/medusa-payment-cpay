@@ -64,6 +64,23 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
 
     console.log(`[cPay webhook] Valid payment callback: Details2=${details2}, Amount=${amountToPay}, cPayRef=${cPayPaymentRef}, Status=${status}`)
 
+    // Identifier guard: when status is "ok" but required identifiers are
+    // missing, we cannot authorize the session. Previously this silently
+    // fell through to a "success" redirect → customer charged at cPay, no
+    // order created on our side.
+    if (status === "ok" && (!resourceId || !details2 || !cPayPaymentRef)) {
+      console.error(
+        `[cPay webhook] Status=ok but missing identifiers: resourceId=${resourceId}, details2=${details2}, cPayPaymentRef=${cPayPaymentRef}`
+      )
+      return respondWithRedirect(
+        res,
+        getStorefrontUrl(req),
+        "fail",
+        ref,
+        `Payment verification failed — please contact support with reference ${ref}`
+      )
+    }
+
     // Find and update the payment session
     if (status === "ok" && resourceId) {
       try {
@@ -84,35 +101,120 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
         )
 
         if (session) {
-          // Verify amount matches what we expected
-          if (session.data?.expected_amount && session.data.expected_amount !== amountToPay) {
+          // HARDENED amount guard: `expected_amount` MUST be present on
+          // the session, and it MUST match the cPay-reported AmountToPay.
+          // Missing `expected_amount` = session was created by a path
+          // that didn't stamp it → we can't verify, so refuse to trust.
+          // (Previously: missing `expected_amount` silently allowed any
+          // AmountToPay through — an attacker who learned the checksum
+          // key could authorise a 1-unit charge for a large cart.)
+          if (!session.data?.expected_amount) {
+            console.error(
+              `[cPay webhook] Session ${session.id} has no expected_amount — refusing to authorise`
+            )
+            return respondWithRedirect(
+              res,
+              getStorefrontUrl(req),
+              "fail",
+              ref,
+              "Session not authorised"
+            )
+          }
+          if (session.data.expected_amount !== amountToPay) {
             console.error(
               `[cPay webhook] Amount mismatch: expected ${session.data.expected_amount}, got ${amountToPay}`
             )
-            return respondWithRedirect(res, getStorefrontUrl(req), "fail", ref, "Amount mismatch")
+            return respondWithRedirect(
+              res,
+              getStorefrontUrl(req),
+              "fail",
+              ref,
+              "Amount mismatch"
+            )
+          }
+
+          // Replay protection: if this cPayPaymentRef has been processed
+          // on this session already, short-circuit. cPay may send PUSH
+          // retries (T1, T3, T5, T7 per spec) if our earlier response
+          // didn't 200 cleanly — we need to be idempotent for those,
+          // and this also makes a forged replay with the same ref a
+          // no-op rather than a double-authorise.
+          const existingRef = session.data?.cpay_payment_ref as
+            | string
+            | undefined
+          if (existingRef && cPayPaymentRef && existingRef === cPayPaymentRef) {
+            console.log(
+              `[cPay webhook] Duplicate PUSH for ref=${cPayPaymentRef} on session ${session.id} — idempotent no-op`
+            )
+            return respondWithRedirect(
+              res,
+              getStorefrontUrl(req),
+              "success",
+              ref
+            )
           }
 
           // Update session data to mark as authorized
-          await paymentModule.updatePaymentSession({
-            id: session.id,
-            data: {
-              ...session.data,
-              cpay_authorized: true,
-              cpay_payment_ref: cPayPaymentRef || undefined,
-              cpay_response: params,
-              authorized_at: new Date().toISOString(),
-              status: "authorized",
-            },
-          })
+          try {
+            await paymentModule.updatePaymentSession({
+              id: session.id,
+              data: {
+                ...session.data,
+                cpay_authorized: true,
+                cpay_payment_ref: cPayPaymentRef || undefined,
+                cpay_response: params,
+                authorized_at: new Date().toISOString(),
+                status: "authorized",
+              },
+            })
+          } catch (updateErr) {
+            // The session update failed. Previously we logged + still
+            // returned success, which lied to the customer (the order
+            // would then throw `__CPAY_NOT_AUTHORIZED__` at complete
+            // time). Be honest — redirect to fail so the callback page
+            // shows a retry option, and return 200 to cPay so it
+            // doesn't flood retries.
+            console.error(
+              `[cPay webhook] updatePaymentSession failed for ${session.id}:`,
+              updateErr
+            )
+            return respondWithRedirect(
+              res,
+              getStorefrontUrl(req),
+              "fail",
+              ref,
+              "Could not finalise payment session"
+            )
+          }
 
           console.log(`[cPay webhook] Session ${session.id} authorized successfully`)
         } else {
-          console.warn(`[cPay webhook] No session found for Details2=${details2} in collection ${resourceId}`)
+          // No matching session means we cannot record the authorization
+          // anywhere. Previously we fell through to "success" and cPay
+          // kept the money with no order on our side.
+          console.error(
+            `[cPay webhook] No session found for Details2=${details2} in collection ${resourceId}`
+          )
+          return respondWithRedirect(
+            res,
+            getStorefrontUrl(req),
+            "fail",
+            ref,
+            `Payment session not found — please contact support with reference ${ref}`
+          )
         }
       } catch (err) {
+        // Inner-catch hardening: listPaymentSessions / amount-check errors
+        // previously fell through to a success redirect. That lies to the
+        // customer. Fail honestly while still returning 200 to cPay.
         console.error("[cPay webhook] Error updating payment session:", err)
-        // Still return 200 to cPay to prevent retries
-        // The session can be reconciled manually
+        return respondWithRedirect(
+          res,
+          getStorefrontUrl(req),
+          "fail",
+          ref,
+          `Payment verification failed — please contact support with reference ${ref}`
+        )
       }
     }
 
@@ -121,22 +223,35 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     return respondWithRedirect(res, getStorefrontUrl(req), redirectStatus, ref)
   } catch (err) {
     console.error("[cPay webhook] Unhandled error:", err)
-    // Always return 200 to cPay to prevent infinite retries
-    return res.status(200).send("OK")
+    // Outer-catch hardening: previously returned plain "OK" which left the
+    // customer's browser stuck on cPay with no redirect. Always send the
+    // HTML redirect so the callback page can show retry/contact options.
+    // Guard against getStorefrontUrl() throwing so we never fail to
+    // return 200 to cPay (which would trigger PUSH retries).
+    try {
+      return respondWithRedirect(
+        res,
+        getStorefrontUrl(req),
+        "fail",
+        undefined,
+        "An internal error occurred"
+      )
+    } catch (redirectErr) {
+      console.error(
+        "[cPay webhook] Could not build redirect in outer catch:",
+        redirectErr
+      )
+      // Last-resort fallback so cPay still gets its required 200.
+      return res.status(200).send("OK")
+    }
   }
 }
 
-/**
- * Also handle GET requests (some browser redirects may use GET).
- * cPay spec: "Read the GET/POST parameters via browser redirect"
- */
-export async function GET(req: MedusaRequest, res: MedusaResponse) {
-  // For GET, parameters are in query string — merge them
-  const params = { ...req.query } as Record<string, string>
-  // Delegate to POST handler logic
-  ;(req as any).body = params
-  return POST(req, res)
-}
+// GET removed — cPay should be configured to use POST for both PUSH and
+// browser redirects. If a GET arrives it's either misconfiguration or an
+// attacker probing; let the framework 404 it. Rationale: GET would leak
+// the ReturnCheckSum params (including the MD5) into access logs, browser
+// history, and proxy/CDN logs.
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -156,7 +271,11 @@ function parseParams(req: MedusaRequest): Record<string, string> {
 }
 
 function getStorefrontUrl(req: MedusaRequest): string {
-  return process.env.CPAY_STOREFRONT_URL || process.env.STORE_CORS?.split(",")[0] || "http://localhost:8000"
+  const url = process.env.CPAY_STOREFRONT_URL || process.env.STORE_CORS?.split(",")[0]
+  if (!url) {
+    throw new Error("CPAY_STOREFRONT_URL or STORE_CORS env var is required")
+  }
+  return url
 }
 
 /**
