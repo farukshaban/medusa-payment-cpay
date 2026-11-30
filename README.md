@@ -42,7 +42,7 @@ The order is placed by the backend when cPay's notification arrives. It does not
 ## Requirements
 
 - Medusa `>= 2.13.0` (built and unit-tested with 2.13.0 and 2.23.1)
-- Node.js 20 or later
+- The Node.js version that your Medusa version requires (Medusa 2.23 needs Node 22.22 or later). To build the plugin from source you need Node 22.
 - A cPay merchant account (merchant ID, merchant name, checksum key from your bank)
 
 ## Installation
