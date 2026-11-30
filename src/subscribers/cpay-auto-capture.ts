@@ -3,13 +3,13 @@ import {
   ContainerRegistrationKeys,
   Modules,
 } from "@medusajs/framework/utils"
-import { capturePaymentWorkflow } from "@medusajs/core-flows"
+import { capturePaymentWorkflow } from "@medusajs/medusa/core-flows"
 
 /**
  * Auto-capture cPay payments when the order is placed.
  *
  * cPay's default transaction type is a one-step **purchase** (spec
- * v2.6.8 p.5): the customer's card is charged immediately on the cPay
+ * v3.5 p.4): the customer's card is charged immediately on the cPay
  * gateway, not reserved. Medusa v2's default `cart.complete()` flow,
  * however, only **authorises** the payment and leaves it marked as
  * such until an admin (or automation) explicitly captures.

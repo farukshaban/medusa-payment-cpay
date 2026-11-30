@@ -1,14 +1,17 @@
 {
   "name": "medusa-payment-cpay",
-  "version": "1.1.0",
-  "description": "cPay payment provider for MedusaJS v2 — card payments via cpay.com.mk",
+  "version": "2.0.0",
+  "description": "cPay payment plugin for MedusaJS v2 — card payments via cpay.com.mk",
   "author": "Carboxmk",
   "license": "MIT",
   "keywords": [
     "medusa",
     "medusajs",
-    "medusa-payment",
+    "medusa-v2",
     "medusa-plugin",
+    "medusa-plugin-integration",
+    "medusa-plugin-payment",
+    "medusa-payment",
     "cpay",
     "payment",
     "payment-provider",
@@ -17,51 +20,53 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/carboxmk/medusa-payment-cpay"
+    "url": "git+https://github.com/farukshaban/medusa-payment-cpay.git"
   },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "bugs": {
+    "url": "https://github.com/farukshaban/medusa-payment-cpay/issues"
+  },
+  "homepage": "https://github.com/farukshaban/medusa-payment-cpay#readme",
   "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
-    },
-    "./provider": {
-      "types": "./dist/provider.d.ts",
-      "default": "./dist/provider.js"
-    },
-    "./webhook": {
-      "types": "./dist/webhook.d.ts",
-      "default": "./dist/webhook.js"
-    },
-    "./checksum": {
-      "types": "./dist/checksum.d.ts",
-      "default": "./dist/checksum.js"
+    "./package.json": "./package.json",
+    "./providers/*": "./.medusa/server/src/providers/*/index.js",
+    "./*": "./.medusa/server/src/*.js",
+    "./admin": {
+      "import": "./.medusa/server/src/admin/index.mjs",
+      "require": "./.medusa/server/src/admin/index.js",
+      "default": "./.medusa/server/src/admin/index.js"
     }
   },
   "files": [
-    "dist",
+    ".medusa/server",
     "storefront",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc",
-    "clean": "rm -rf dist",
-    "prepublishOnly": "npm run clean && npm run build",
-    "test": "jest --passWithNoTests"
+    "build": "medusa plugin:build",
+    "dev": "medusa plugin:develop",
+    "typecheck": "tsc --noEmit -p tests/tsconfig.json",
+    "test": "jest",
+    "prepublishOnly": "medusa plugin:build"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "peerDependencies": {
-    "@medusajs/core-flows": ">=2.0.0",
-    "@medusajs/framework": ">=2.0.0"
+    "@medusajs/framework": ">=2.13.0",
+    "@medusajs/medusa": ">=2.13.0"
   },
   "devDependencies": {
-    "@medusajs/core-flows": "^2.0.0",
-    "@medusajs/framework": "^2.0.0",
-    "@types/express": "^4.17.21",
+    "@medusajs/cli": "2.23.1",
+    "@medusajs/framework": "2.23.1",
+    "@medusajs/medusa": "2.23.1",
+    "@swc/core": "^1.7.28",
     "@types/jest": "^29.5.0",
+    "@types/node": "^20.0.0",
     "jest": "^29.7.0",
     "ts-jest": "^29.1.0",
+    "ts-node": "^10.9.2",
     "typescript": "^5.3.0"
   }
 }

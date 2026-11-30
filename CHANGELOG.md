@@ -1,47 +1,41 @@
 # Changelog
 
-## 1.2.0 — 2026-07-08
+## 2.0.0 — 2026-11-30
 
-> These notes describe behavior currently shipped in the **deployed integration**
-> (carbox-backend `src/api/webhooks/cpay` + carbox-storefront). The standalone
-> package's `webhook.ts` has not yet been ported — bring it in sync when copying
-> these files back into the package.
+**Breaking release.** The package is now a Medusa plugin. See "Upgrade from 1.x" in the README.
+
+### Changed (breaking)
+- **Medusa plugin.** The webhook route (`POST /webhooks/cpay`) and the auto-capture subscriber load automatically. No files to copy, no body-parser middleware. Register the plugin under `plugins` and the provider as `medusa-payment-cpay/providers/cpay`.
+- Requires Medusa `>= 2.13.0` (was `>= 2.0.0`, which was never verified).
+- No root export. Checksum utilities are at `medusa-payment-cpay/lib/checksum`.
+- `generateChecksum` no longer returns `inputString` (it contained the checksum key).
+- `storefrontUrl` is no longer a required provider option. The webhook reads `CPAY_STOREFRONT_URL`.
+- `Country` is sent as ISO 3166-1 numeric, `Telephone` as digits only; `Address` and `City` are limited to 50 characters. Values that do not fit a numeric cPay field are omitted.
+- The provider's `getWebhookActionAndData` returns `not_supported`. Only `/webhooks/cpay` handles cPay callbacks.
 
 ### Added
-- **Backend-side order placement (full decouple).** The webhook now runs
-  `completeCartWorkflow` the moment it authorizes the payment, so order creation
-  no longer depends on the customer's browser returning to the callback page —
-  closing the "money taken, no order" gap on the happy path. Idempotent per cart
-  (returns the existing order for an already-completed cart; skips when
-  `cart.completed_at` is set) → no double order. Capture stays a local state
-  transition → no double charge. Best-effort: a completion failure is
-  dead-lettered but still returns the success redirect (money already captured).
-- **cPay response tracking on the order.** `cpay_details2` (our ref),
-  `cpay_payment_ref` (bank ref), `cpay_amount`, and `cpay_authorized_at` are
-  stamped on `order.metadata` for support / refunds / reconciliation. The full
-  raw response stays on `payment_session.data.cpay_response`; the `ReturnCheckSum`
-  is deliberately kept off client-readable `order.metadata` to prevent an offline
-  checksum-key recovery attempt.
-- **`GET /store/cpay/order-by-ref/:ref`** (storefront backend) resolves a Details2
-  reference to an existing order (`{ order_id, country_code }`), letting the
-  callback redirect a cookieless duplicate/late invocation to the confirmation
-  page.
-
-### Changed
-- Webhook browser-return HTML now performs a **single** navigation
-  (`window.location.replace`, with the meta-refresh confined to `<noscript>`),
-  replacing the previous meta-refresh + `location.href` combo that could load the
-  callback twice and run `placeOrder` a second time.
-- Storefront `placeOrder` accepts a cPay ref and recovers the existing order
-  instead of throwing when the cart cookie is gone.
+- **Backend-side order placement.** The webhook completes the cart when it authorizes the payment, so the order does not depend on the customer's browser. Idempotent per cart. The storefront callback receives `order_id`.
+- **cPay references on the order:** `cpay_details2`, `cpay_payment_ref`, `cpay_amount`, `cpay_authorized_at` in `order.metadata`. The full response stays on the payment session.
+- **Failed payments are recorded** on the payment session (`cpay_failed`, `cpay_payment_ref_on_fail`, `failed_at`).
+- **SHA256 checksum** (specification v3.5, HMAC-SHA256) with `checksumAlgorithm: "sha256"` / `CPAY_CHECKSUM_ALGORITHM`. Matches the specification example; not yet run against the cPay system. MD5 stays the default.
+- `isSimple` option (specification v3.x).
+- `[cpay-deadletter]` log lines for payments that need manual reconciliation.
+- Tests for the provider and the webhook; CI.
 
 ### Fixed
-- False "No existing cart found when placing an order" alerts caused by a
-  duplicate `placeOrder` running after the first success had already cleared the
-  cart cookie (the order existed; nothing was lost). Addressed at the root: the
-  browser dependency (decouple, above), the duplicate navigation (single
-  redirect), and the storefront cart cookie is now `sameSite: lax` + `path: /`
-  (was `strict`) so it survives the cross-site return from the gateway.
+- The webhook no longer needs `resource_id` in the callback URL (Medusa does not supply it, so every successful payment was refused). The session is found from the signed response.
+- `updatePaymentSession` is called with `amount`, `currency_code` and `provider_id` (the Payment Module rejects an update without them).
+- The redirect page navigates one time (`location.replace`, meta refresh only in `<noscript>`). Two navigations could run the callback page two times.
+- Amounts are validated and rounded. A fractional amount produced an invalid `AmountToPay` (for example `19.99` gave `1998.9999999999998`).
+- The provider ID is no longer hard-coded to `pp_cpay_cpay` in the webhook.
+- ReturnCheckSum validation accepts new parameters that cPay adds (the specification allows this) when they are signed and present in the body. The 1.1.0 allowlist would have refused every payment after such a change.
+
+### Security
+- Stricter consistency checks on callbacks: a callback without a valid `status` does nothing, and success and failure callbacks for the same payment reference cannot contradict each other.
+- Payment session data is fully set by the provider when a session is created.
+- Validation errors no longer contain the computed checksum.
+- `Details2` is generated with a cryptographic random source.
+- Checksum comparison is constant-time.
 
 ## 1.1.0 — 2026-04-24
 

@@ -1,8 +1,6 @@
 module.exports = {
   testEnvironment: "node",
-  transform: {
-    "^.+\\.ts$": "ts-jest",
-  },
-  testMatch: ["**/src/__tests__/**/*.test.ts"],
+  transform: { "^.+\\.ts$": ["ts-jest", { diagnostics: false }] },
+  testMatch: ["**/tests/**/*.test.ts"],
   moduleFileExtensions: ["ts", "js", "json"],
 }

@@ -1,23 +1,33 @@
 /**
  * cPay CheckSum Specification Implementation
  *
- * Implements the MD5 checksum algorithm as defined in cPay Merchant Integration
- * Specification v2.6.8, Appendix A.
+ * Implements the checksum of the cPay Merchant Integration Specification,
+ * Appendix A. Two algorithms are supported:
  *
- * The checksum protects payment integrity:
- * - Request CheckSum: merchant -> cPay (proves request authenticity)
- * - ReturnCheckSum: cPay -> merchant (proves response authenticity)
- *
- * Algorithm:
- *   InputString = Header + Value1 + Value2 + ... + ValueN + ChecksumAuthKey
- *   CheckSum    = MD5(UTF-8(InputString))  // 32-char uppercase hex
+ * - "md5" (specification v2.6.x, default):
+ *     CheckSum = MD5(UTF-8(Header + Values + ChecksumAuthKey)), uppercase hex
+ * - "sha256" (specification v3.x):
+ *     CheckSum = HMAC-SHA256(key = ChecksumAuthKey, UTF-8(Header + Values)),
+ *     lowercase hex. Verified against the Appendix A example of v3.5.
  *
  * Header format:
  *   NN + ParamName1,ParamName2,...ParamNameN, + LLL1 + LLL2 + ... + LLLN
  *   where NN = param count (2 digits), LLL = value length (3 digits each)
  */
 
-import { createHash } from "crypto"
+import { createHash, createHmac, timingSafeEqual } from "crypto"
+
+export type ChecksumAlgorithm = "md5" | "sha256"
+
+/**
+ * Read an algorithm name from configuration. Throws on an unknown value so
+ * that a typo fails at startup and not on the first payment.
+ */
+export function parseChecksumAlgorithm(value?: string): ChecksumAlgorithm {
+  const v = (value ?? "md5").toLowerCase()
+  if (v === "md5" || v === "sha256") return v
+  throw new Error(`cPay: unknown checksum algorithm "${value}" (use "md5" or "sha256")`)
+}
 
 export interface ChecksumParam {
   name: string
@@ -75,11 +85,24 @@ export function md5Hash(input: string): string {
 }
 
 /**
+ * Compute the checksum of `header + values` with the merchant key.
+ */
+export function computeChecksum(
+  headerAndValues: string,
+  checksumKey: string,
+  algorithm: ChecksumAlgorithm = "md5"
+): string {
+  return algorithm === "sha256"
+    ? createHmac("sha256", checksumKey).update(headerAndValues, "utf8").digest("hex")
+    : md5Hash(headerAndValues + checksumKey)
+}
+
+/**
  * Generate the CheckSum and CheckSumHeader for a cPay payment request.
  *
  * @param params - Ordered array of {name, value} pairs (only non-empty values)
  * @param checksumKey - The merchant's checksum authentication key
- * @returns header (CheckSumHeader), checksum (CheckSum), and inputString for debugging
+ * @param algorithm - "md5" (default) or "sha256"
  *
  * @example
  * ```ts
@@ -98,13 +121,12 @@ export function md5Hash(input: string): string {
  */
 export function generateChecksum(
   params: ChecksumParam[],
-  checksumKey: string
-): { header: string; checksum: string; inputString: string } {
+  checksumKey: string,
+  algorithm: ChecksumAlgorithm = "md5"
+): { header: string; checksum: string } {
   const header = buildChecksumHeader(params)
-  const inputString = buildInputString(header, params, checksumKey)
-  const checksum = md5Hash(inputString)
-
-  return { header, checksum, inputString }
+  const values = params.map((p) => p.value).join("")
+  return { header, checksum: computeChecksum(header + values, checksumKey, algorithm) }
 }
 
 /**
@@ -164,42 +186,9 @@ export function parseChecksumHeader(header: string): {
  * @param returnChecksumHeader - The ReturnCheckSumHeader from cPay
  * @param returnChecksum - The ReturnCheckSum from cPay
  * @param checksumKey - The merchant's checksum authentication key
+ * @param algorithm - "md5" (default) or "sha256"
  * @returns Validation result with error details if invalid
  */
-// Allowlist of parameter names that MAY appear in a ReturnCheckSumHeader.
-// Every name in the supplied header must exist here; any unexpected name
-// is rejected so an attacker can't coerce the validator into hashing an
-// arbitrary attribute the server happens to echo back (e.g. by crafting
-// a header that includes attacker-controlled fields with zero lengths).
-//
-// Derived from cPay spec v2.6.8 Appendix A — Return CheckSum section.
-const ALLOWED_RETURN_PARAM_NAMES = new Set([
-  "PaymentOKURL",
-  "PaymentFailURL",
-  "AmountToPay",
-  "AmountCurrency",
-  "PayToMerchant",
-  "MerchantName",
-  "Details1",
-  "Details2",
-  "Fee",
-  "CRef",
-  "TransactionType",
-  "Installment",
-  "RPRef",
-  "OriginalAmount",
-  "OriginalCurrency",
-  "FirstName",
-  "LastName",
-  "Address",
-  "City",
-  "Zip",
-  "Country",
-  "Telephone",
-  "Email",
-  "cPayPaymentRef",
-])
-
 // Params that MUST be present for a ReturnCheckSum to be trusted. If cPay
 // ever omits one of these, the response is unsigned for the fields we
 // actually rely on for fraud detection — reject.
@@ -214,33 +203,32 @@ const REQUIRED_RETURN_PARAM_NAMES = [
   "PaymentFailURL",
 ]
 
+const CHECKSUM_LENGTH: Record<ChecksumAlgorithm, number> = { md5: 32, sha256: 64 }
+
 export function validateReturnChecksum(
   responseParams: Record<string, string>,
   returnChecksumHeader: string,
   returnChecksum: string,
-  checksumKey: string
+  checksumKey: string,
+  algorithm: ChecksumAlgorithm = "md5"
 ): { valid: boolean; error?: string } {
-  // Rejection conditions (in order): (1) unexpected param name in header,
-  // (2) required param missing from header, (3) header-declared param
-  // missing from the response body, (4) per-param length mismatch,
-  // (5) final MD5 checksum mismatch.
+  // Rejection conditions (in order): (1) checksum length does not fit the
+  // configured algorithm, (2) required param missing from header,
+  // (3) header-declared param missing from the response body,
+  // (4) per-param length mismatch, (5) checksum mismatch.
   try {
-    const { paramNames, lengths } = parseChecksumHeader(returnChecksumHeader)
-
-    // Reject any name the merchant didn't opt-in to. Without this, an
-    // attacker could ship a header declaring some unknown field with
-    // length 0 and still pass validation because responseParams[name]
-    // would be `undefined` → coerced to `""` → accepted as "valid".
-    for (const name of paramNames) {
-      if (!ALLOWED_RETURN_PARAM_NAMES.has(name)) {
-        return {
-          valid: false,
-          error: `ReturnCheckSumHeader contains unexpected parameter: ${name}`,
-        }
+    // A wrong algorithm setting makes every callback fail after the money is
+    // taken. Name the cause, so it is not mistaken for a forged request.
+    if (returnChecksum.length !== CHECKSUM_LENGTH[algorithm]) {
+      return {
+        valid: false,
+        error: `ReturnCheckSum has ${returnChecksum.length} characters, but the configured algorithm "${algorithm}" gives ${CHECKSUM_LENGTH[algorithm]} — check the checksum algorithm setting`,
       }
     }
 
-    // Every security-critical field must actually be present and non-empty.
+    const { paramNames, lengths } = parseChecksumHeader(returnChecksumHeader)
+
+    // Every security-critical field must be signed.
     for (const required of REQUIRED_RETURN_PARAM_NAMES) {
       if (!paramNames.includes(required)) {
         return {
@@ -250,9 +238,10 @@ export function validateReturnChecksum(
       }
     }
 
-    // Verify every name declared in the header exists verbatim in the
-    // response — no more coercing missing → "". A missing param here
-    // means cPay didn't sign that field → we refuse to sign it either.
+    // Every name declared in the header must exist verbatim in the response.
+    // A missing value is never coerced to "". The specification lets cPay add
+    // new parameters to the header, so unknown names are accepted when they
+    // are present in the body: they are covered by the checksum like the rest.
     for (const name of paramNames) {
       if (!Object.prototype.hasOwnProperty.call(responseParams, name)) {
         return {
@@ -263,11 +252,8 @@ export function validateReturnChecksum(
     }
 
     // Verify value lengths match header declaration (integrity check).
-    // The hasOwnProperty check above already guaranteed presence; the
-    // `?? ""` here is a defensive fallback only.
     for (let i = 0; i < paramNames.length; i++) {
-      const value = responseParams[paramNames[i]] ?? ""
-      const actualLength = Array.from(value).length
+      const actualLength = Array.from(responseParams[paramNames[i]]).length
       if (actualLength !== lengths[i]) {
         return {
           valid: false,
@@ -276,21 +262,19 @@ export function validateReturnChecksum(
       }
     }
 
-    // Build input string using cPay's header (not a rebuilt one)
-    // InputString = ReturnCheckSumHeader + Values(in header order) + ChecksumKey
-    let inputString = returnChecksumHeader
-    for (const name of paramNames) {
-      inputString += responseParams[name] ?? ""
-    }
-    inputString += checksumKey
+    // Use cPay's header (not a rebuilt one), values in header order.
+    const values = paramNames.map((name) => responseParams[name]).join("")
+    const computed = computeChecksum(returnChecksumHeader + values, checksumKey, algorithm)
 
-    const computed = md5Hash(inputString)
-
-    if (computed !== returnChecksum.toUpperCase()) {
-      return {
-        valid: false,
-        error: `Checksum mismatch: computed ${computed}, received ${returnChecksum.toUpperCase()}`,
-      }
+    // Lengths are equal here (checked above). Hex case differs between
+    // algorithms, so compare case-insensitively.
+    const equal = timingSafeEqual(
+      Buffer.from(computed.toLowerCase()),
+      Buffer.from(returnChecksum.toLowerCase())
+    )
+    if (!equal) {
+      // The computed value is a valid signature for the supplied params — never return or log it.
+      return { valid: false, error: "Checksum mismatch" }
     }
 
     return { valid: true }

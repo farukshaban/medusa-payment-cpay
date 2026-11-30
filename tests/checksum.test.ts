@@ -1,20 +1,20 @@
 /**
  * Unit tests for cPay checksum algorithm.
  *
- * Test vectors are taken directly from the cPay Merchant Integration
- * Specification v2.6.8, Appendix A.
- *
- * Run: npx jest src/modules/cpay/__tests__/checksum.test.ts
+ * MD5 vectors: cPay Merchant Integration Specification v2.6.8, Appendix A.
+ * SHA256 vector: specification v3.5, Appendix A.
  */
 
 import {
   buildChecksumHeader,
   buildInputString,
+  computeChecksum,
   generateChecksum,
+  parseChecksumAlgorithm,
   md5Hash,
   parseChecksumHeader,
   validateReturnChecksum,
-} from "../checksum"
+} from "../src/lib/checksum"
 
 describe("cPay Checksum — Spec Example 1 (8 params)", () => {
   const params = [
@@ -47,9 +47,8 @@ describe("cPay Checksum — Spec Example 1 (8 params)", () => {
   })
 
   test("generateChecksum produces correct MD5 hash", () => {
-    const { header, checksum, inputString } = generateChecksum(params, checksumKey)
+    const { header, checksum } = generateChecksum(params, checksumKey)
     expect(header).toBe(expectedHeader)
-    expect(inputString).toBe(expectedInputString)
     expect(checksum).toBe(expectedChecksum)
   })
 })
@@ -161,23 +160,41 @@ describe("cPay ReturnCheckSum — Spec Example (17 params, swapped first two)", 
     expect(result.valid).toBe(false)
   })
 
-  test("rejects an unexpected parameter name in the header", () => {
-    // Header declares BogusField (not in the allowlist) with length 0
+  test("accepts a new parameter that cPay adds, when it is signed and present", () => {
+    // The specification lets cPay add parameters to the return checksum.
+    const signed = [
+      ...Object.entries(responseParams)
+        .filter(([name]) => !name.startsWith("ReturnCheckSum"))
+        .map(([name, value]) => ({ name, value: value as string })),
+      { name: "NewCpayField", value: "abc" },
+    ]
+    const { header, checksum } = generateChecksum(signed, checksumKey)
+    const result = validateReturnChecksum(
+      { ...responseParams, NewCpayField: "abc" },
+      header,
+      checksum,
+      checksumKey
+    )
+    expect(result).toEqual({ valid: true })
+  })
+
+  test("rejects a declared parameter that is absent from the body", () => {
     const badHeader =
       "09PaymentFailURL,PaymentOKURL,AmountToPay,AmountCurrency,PayToMerchant,Details1,Details2,MerchantName,BogusField,018016003003010008003014000"
-    const paramsWithBogus = {
-      ...responseParams,
-      BogusField: "",
-    }
     const result = validateReturnChecksum(
-      paramsWithBogus,
+      responseParams,
       badHeader,
       expectedReturnChecksum,
       checksumKey
     )
     expect(result.valid).toBe(false)
-    expect(result.error).toMatch(/unexpected parameter/i)
     expect(result.error).toMatch(/BogusField/)
+  })
+
+  test("a mismatch error does not reveal the correct checksum", () => {
+    const result = validateReturnChecksum(responseParams, returnChecksumHeader, "0".repeat(32), checksumKey)
+    expect(result.valid).toBe(false)
+    expect(result.error).not.toContain(expectedReturnChecksum)
   })
 
   test("rejects when a required parameter is missing from the header", () => {
@@ -281,5 +298,55 @@ describe("md5Hash", () => {
     const hash = md5Hash("test")
     expect(hash).toHaveLength(32)
     expect(hash).toMatch(/^[0-9A-F]{32}$/)
+  })
+})
+
+describe("SHA256 (specification v3.5)", () => {
+  // Appendix A example, verbatim. The example input string has "Invoice1000"
+  // (11 characters) under a header that declares 012, so the document is
+  // inconsistent with itself. We test the hash on the literal input string.
+  const literalInput =
+    "18AmountToPay,PayToMerchant,MerchantName,AmountCurrency,Details1,Details2,PaymentOKURL,PaymentFailURL,FirstName,LastName,Address,City,Zip,Country,Telephone,Email,OriginalAmount,OriginalCurrency,004010008003012009024026005008015006004003014019003003" +
+    "13001000000047MKPAYMK1MKDInvoice1000123456789http://merchantOKurl.comhttp://merchantFailurl.comDejanPavlovicOrce Nikolov 71Skopje1000807+389 2 125 495filmfest@mol.com.mk150EUR"
+
+  test("matches the Appendix A checksum", () => {
+    expect(computeChecksum(literalInput, "TEST_PASS", "sha256")).toBe(
+      "aa535a028a74cb1b86429cdeb221f1b1d8955eedcb8ddc56ee030c4d40fbeb4e"
+    )
+  })
+
+  const signed = [
+    { name: "PaymentFailURL", value: "https://shop/fail" },
+    { name: "PaymentOKURL", value: "https://shop/ok" },
+    { name: "AmountToPay", value: "41000" },
+    { name: "AmountCurrency", value: "MKD" },
+    { name: "PayToMerchant", value: "1000000003" },
+    { name: "Details1", value: "Online purchase" },
+    { name: "Details2", value: "Ab12Cd34Ef" },
+    { name: "MerchantName", value: "Shop" },
+    { name: "cPayPaymentRef", value: "123456" },
+  ]
+  const body = Object.fromEntries(signed.map((p) => [p.name, p.value]))
+
+  test("generate and validate agree", () => {
+    const { header, checksum } = generateChecksum(signed, "KEY", "sha256")
+    expect(checksum).toMatch(/^[0-9a-f]{64}$/)
+    expect(validateReturnChecksum(body, header, checksum, "KEY", "sha256")).toEqual({ valid: true })
+    expect(validateReturnChecksum(body, header, checksum.toUpperCase(), "KEY", "sha256").valid).toBe(true)
+    expect(validateReturnChecksum(body, header, checksum, "OTHER", "sha256").valid).toBe(false)
+    expect(validateReturnChecksum({ ...body, AmountToPay: "10000" }, header, checksum, "KEY", "sha256").valid).toBe(false)
+  })
+
+  test("an algorithm mismatch gives a configuration error", () => {
+    const { header, checksum } = generateChecksum(signed, "KEY", "sha256")
+    const result = validateReturnChecksum(body, header, checksum, "KEY", "md5")
+    expect(result.valid).toBe(false)
+    expect(result.error).toMatch(/algorithm/)
+  })
+
+  test("parseChecksumAlgorithm", () => {
+    expect(parseChecksumAlgorithm(undefined)).toBe("md5")
+    expect(parseChecksumAlgorithm("SHA256")).toBe("sha256")
+    expect(() => parseChecksumAlgorithm("sha1")).toThrow()
   })
 })

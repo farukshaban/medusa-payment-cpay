@@ -6,3 +6,6 @@ dist/
 
 # Claude Flow (local agent session state — not project code)
 .claude-flow/
+
+# Medusa plugin build output
+.medusa/

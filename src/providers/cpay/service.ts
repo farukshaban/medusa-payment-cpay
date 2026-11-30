@@ -1,4 +1,9 @@
-import { AbstractPaymentProvider, BigNumber } from "@medusajs/framework/utils"
+import { randomInt } from "crypto"
+import {
+  AbstractPaymentProvider,
+  BigNumber,
+  defaultCountries,
+} from "@medusajs/framework/utils"
 import type {
   AuthorizePaymentInput,
   AuthorizePaymentOutput,
@@ -22,13 +27,20 @@ import type {
   WebhookActionResult,
 } from "@medusajs/framework/types"
 
-import { generateChecksum, validateReturnChecksum } from "./checksum"
+import {
+  generateChecksum,
+  parseChecksumAlgorithm,
+  type ChecksumAlgorithm,
+} from "../../lib/checksum"
 import type {
   CPayOptions,
   CPayRequestParams,
   CPaySessionData,
-} from "./types"
-import { CPAY_PARAM_ORDER } from "./types"
+} from "../../lib/types"
+import { CPAY_PARAM_ORDER } from "../../lib/types"
+
+// cPay: "Last two digits must always be 00" for these currencies.
+const WHOLE_UNIT_CURRENCIES = ["MKD", "ALL"]
 
 /**
  * cPay Payment Provider for MedusaJS v2
@@ -37,12 +49,14 @@ import { CPAY_PARAM_ORDER } from "./types"
  * 1. initiatePayment() — builds cPay form parameters + checksum
  * 2. Frontend redirects customer to cPay via hidden form POST
  * 3. Customer enters card details on cPay's secure page
- * 4. cPay sends PUSH notification + browser redirect to webhook
- * 5. Webhook validates ReturnCheckSum + authorizes payment session
- * 6. Frontend completes the cart → order is created
+ * 4. cPay sends PUSH notification + browser redirect to /webhooks/cpay
+ * 5. The webhook validates ReturnCheckSum, authorizes the payment session
+ *    and places the order
  */
 class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
   static identifier = "cpay"
+
+  private readonly algorithm_: ChecksumAlgorithm
 
   constructor(
     container: Record<string, unknown>,
@@ -50,6 +64,7 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
   ) {
     super(container, options)
     this.validateOptions(options)
+    this.algorithm_ = parseChecksumAlgorithm(options.checksumAlgorithm)
   }
 
   private validateOptions(options: CPayOptions) {
@@ -59,7 +74,6 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
       "checksumKey",
       "paymentUrl",
       "callbackBaseUrl",
-      "storefrontUrl",
     ]
     for (const key of required) {
       if (!options[key]) {
@@ -76,7 +90,7 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
     const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     let result = ""
     for (let i = 0; i < 10; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length))
+      result += chars.charAt(randomInt(chars.length))
     }
     return result
   }
@@ -105,6 +119,33 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
       .substring(0, maxLen)
   }
 
+  /**
+   * Digits of `value`, or "" when there are none or more than maxLen.
+   * A numeric cPay field that does not fit is omitted, not sent malformed.
+   */
+  private digits(value: string | undefined, maxLen: number): string {
+    const d = (value ?? "").replace(/\D/g, "")
+    return d.length <= maxLen ? d : ""
+  }
+
+  /**
+   * AmountToPay: the amount ×100. MKD and ALL must be whole units, so a
+   * fractional total is rounded to the nearest unit (cPay rejects it
+   * otherwise and the customer cannot pay).
+   */
+  private toCpayAmount(amount: unknown, currency: string): number {
+    const raw = Number(amount)
+    const cpayAmount = WHOLE_UNIT_CURRENCIES.includes(currency)
+      ? Math.round(raw) * 100
+      : Math.round(raw * 100)
+    if (!Number.isFinite(raw) || cpayAmount <= 0) {
+      throw new Error(
+        `cPay cannot accept amount=${amount} ${currency}: it must be a positive number`
+      )
+    }
+    return cpayAmount
+  }
+
   // ---------------------------------------------------------------------------
   // AbstractPaymentProvider methods
   // ---------------------------------------------------------------------------
@@ -116,33 +157,40 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
     const options = this.config
 
     const details2 = this.generateDetails2()
+    const currency = currency_code.toUpperCase()
 
-    // cPay requires AmountToPay = price in denar * 100 (last two digits always 00)
-    // Medusa passes the amount in the currency's smallest unit.
-    // For MKD (zero-decimal currency), Medusa passes the whole denar amount directly.
-    // e.g. 410 MKD → Medusa sends 410 → cPay needs 41000
-    const numericAmount = Number(amount)
-    const amountToPay = String(numericAmount * 100)
+    const cpayAmount = this.toCpayAmount(amount, currency)
+    const amountToPay = String(cpayAmount)
+    const wasRounded = Math.abs(cpayAmount - Number(amount) * 100) > 1e-6
+    if (wasRounded) {
+      ;(this.container as any).logger?.warn?.(
+        `[cpay] Rounded amount ${amount} ${currency} to ${cpayAmount / 100}. ` +
+          `Find the price or promotion that gave a fractional total.`
+      )
+    }
 
-    // Build callback URLs with identifiers for webhook lookup
-    const resourceId = (context as any)?.resource_id ?? ""
-    const callbackParams = new URLSearchParams({
-      ref: details2,
-      resource_id: String(resourceId),
-    })
+    // Callback URLs. `sid` is the Medusa payment session ID: cPay signs both
+    // URLs in the ReturnCheckSum, so the webhook can read it from the signed
+    // body and get the session directly. `ref` is a trace ID for the
+    // storefront. `status` is the only thing that tells the two URLs apart.
+    const callbackParams = new URLSearchParams({ ref: details2 })
+    const sessionId = (input.data as any)?.session_id
+    if (sessionId) callbackParams.set("sid", String(sessionId))
     const okUrl = `${options.callbackBaseUrl}/webhooks/cpay?${callbackParams}&status=ok`
     const failUrl = `${options.callbackBaseUrl}/webhooks/cpay?${callbackParams}&status=fail`
 
     // Extract optional customer details from context
     const customer = (context as any)?.customer ?? {}
     const billingAddress = (context as any)?.billing_address ?? {}
+    const email: string = (context as any)?.email || customer.email || ""
+    const alpha2 = String(billingAddress.country_code ?? "").toUpperCase()
 
-    // Build all parameters
+    // Build all parameters (formats and lengths: specification v3.5, p. 6-8)
     const allParams: Record<string, string | undefined> = {
       PaymentOKURL: okUrl,
       PaymentFailURL: failUrl,
       AmountToPay: amountToPay,
-      AmountCurrency: currency_code.toUpperCase(),
+      AmountCurrency: currency,
       PayToMerchant: options.merchantId,
       Details1: this.sanitize(
         (context as any)?.details1 || "Online purchase",
@@ -158,18 +206,18 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
         customer.last_name || billingAddress.last_name,
         64
       ),
-      Address: this.sanitize(billingAddress.address_1, 128),
-      City: this.sanitize(billingAddress.city, 100),
-      Zip: this.sanitize(billingAddress.postal_code, 50),
-      Country: this.sanitize(
-        billingAddress.country_code?.toUpperCase(),
-        100
-      ),
-      Telephone: this.sanitize(customer.phone || billingAddress.phone, 32),
-      Email: this.sanitize(
-        (context as any)?.email || customer.email,
-        64
-      ),
+      Address: this.sanitize(billingAddress.address_1, 50),
+      City: this.sanitize(billingAddress.city, 50),
+      // Numeric only. A postal code with letters is omitted.
+      Zip: /^[\d\s]*$/.test(billingAddress.postal_code ?? "")
+        ? this.digits(billingAddress.postal_code, 16)
+        : "",
+      // ISO 3166-1 numeric, e.g. 807 for North Macedonia
+      Country:
+        defaultCountries.find((c) => c.alpha2.toUpperCase() === alpha2)
+          ?.numeric ?? "",
+      Telephone: this.digits(customer.phone || billingAddress.phone, 15),
+      Email: email.length <= 64 ? this.sanitize(email, 64) : "",
     }
 
     // Optional fields from context
@@ -187,13 +235,14 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
     const checksumParams = this.buildChecksumParams(allParams)
     const { header, checksum } = generateChecksum(
       checksumParams,
-      options.checksumKey
+      options.checksumKey,
+      this.algorithm_
     )
 
     // Build the form parameters for the storefront
     const formParams: CPayRequestParams = {
       AmountToPay: amountToPay,
-      AmountCurrency: allParams.AmountCurrency!,
+      AmountCurrency: currency,
       Details1: allParams.Details1!,
       Details2: details2,
       PayToMerchant: options.merchantId,
@@ -203,6 +252,8 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
       CheckSumHeader: header,
       CheckSum: checksum,
     }
+    // Not part of the checksum (specification v3.5, p. 6)
+    if (options.isSimple) formParams.isSimple = "true"
 
     // Add non-empty optional fields to form params
     const optionalFields = [
@@ -217,18 +268,28 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
       }
     }
 
-    const sessionData: CPaySessionData = {
+    const sessionData = {
       cpay_form_params: formParams,
       cpay_payment_url: options.paymentUrl,
       details2,
       expected_amount: amountToPay,
       status: "pending",
+      // Medusa stores `{ ...clientData, ...thisData }`, and the Store API
+      // accepts any `data` from the storefront. Every key that the webhook or
+      // this provider owns must be set here, so a client value cannot survive.
+      cpay_authorized: false,
+      cpay_payment_ref: null,
+      cpay_response: null,
+      authorized_at: null,
+      captured_at: null,
+      canceled_at: null,
+      cpay_failed: false,
+      cpay_payment_ref_on_fail: null,
+      // Audit trail for reconciliation
+      ...(wasRounded ? { raw_amount_before_rounding: String(amount) } : {}),
     }
 
-    return {
-      id: details2,
-      data: sessionData as unknown as Record<string, unknown>,
-    }
+    return { id: details2, data: sessionData }
   }
 
   async authorizePayment(
@@ -272,19 +333,17 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
   async refundPayment(
     input: RefundPaymentInput
   ): Promise<RefundPaymentOutput> {
-    // cPay refunds (credit transactions) require TransactionType=004
-    // and are typically initiated through the cPay merchant portal
-    // or via a separate redirect with TransactionType=004.
-    //
-    // For automated refunds, this would need a separate integration
-    // with cPay's credit transaction flow.
+    // RECORD ONLY: this does not move money. Make the refund in the cPay
+    // merchant portal (or through the bank), then record it in Medusa.
+    // An automatic refund needs the cPay credit transaction
+    // (TransactionType=004), which requires a separate contract with the bank.
     return {
       data: {
         ...(input.data ?? {}),
         status: "refunded",
         refunded_at: new Date().toISOString(),
         refund_note:
-          "Refund initiated. Complete via cPay merchant portal if not auto-processed.",
+          "Recorded in Medusa only. Make the refund in the cPay merchant portal.",
       },
     }
   }
@@ -332,49 +391,15 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
   }
 
   async getWebhookActionAndData(
-    payload: ProviderWebhookPayload["payload"]
+    _payload: ProviderWebhookPayload["payload"]
   ): Promise<WebhookActionResult> {
-    const { data: webhookData } = payload
-    const options = this.config
-
-    // Parse the webhook payload (cPay POST parameters)
-    const params = webhookData as unknown as Record<string, string>
-    const returnChecksumHeader = params.ReturnCheckSumHeader
-    const returnChecksum = params.ReturnCheckSum
-
-    if (!returnChecksumHeader || !returnChecksum) {
-      return {
-        action: "not_supported",
-        data: { session_id: "", amount: new BigNumber(0) },
-      }
-    }
-
-    // Validate the ReturnCheckSum
-    const validation = validateReturnChecksum(
-      params,
-      returnChecksumHeader,
-      returnChecksum,
-      options.checksumKey
-    )
-
-    if (!validation.valid) {
-      console.error("[cPay] ReturnCheckSum validation failed:", validation.error)
-      return {
-        action: "failed",
-        data: {
-          session_id: params.Details2 || "",
-          amount: new BigNumber(parseInt(params.AmountToPay, 10) || 0),
-        },
-      }
-    }
-
-    // CheckSum valid — payment authorized
+    // cPay callbacks are handled by the plugin's /webhooks/cpay route, which
+    // must also answer the customer's browser with a redirect page. Medusa's
+    // generic /hooks/payment route cannot do that, and a callback body does
+    // not say if the payment succeeded, so it is not supported here.
     return {
-      action: "authorized",
-      data: {
-        session_id: params.Details2,
-        amount: new BigNumber(parseInt(params.AmountToPay, 10)),
-      },
+      action: "not_supported",
+      data: { session_id: "", amount: new BigNumber(0) },
     }
   }
 }

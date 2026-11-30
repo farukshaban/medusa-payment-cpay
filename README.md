@@ -1,10 +1,18 @@
 # medusa-payment-cpay
 
-cPay payment provider for [MedusaJS v2](https://medusajs.com). Integrates the [cPay](https://www.cpay.com.mk) card payment gateway used in North Macedonia.
+cPay payment plugin for [MedusaJS v2](https://medusajs.com). Integrates the [cPay](https://www.cpay.com.mk) card payment gateway used in North Macedonia.
 
-Built according to **cPay Merchant Integration Specification v2.6.8**.
+The plugin ships three parts, and Medusa loads all of them automatically:
+
+- a **Payment Module Provider** (`cpay`) that builds the signed cPay payment form,
+- the **webhook route** `POST /webhooks/cpay` that validates cPay's response, authorizes the payment and places the order,
+- a **subscriber** that captures the payment in Medusa when the order is placed.
+
+Built against the **cPay Merchant Integration Specification** v2.6.8 (MD5 checksum, default) with opt-in support for v3.5 (SHA256 checksum).
 
 Supported cards: MasterCard, Maestro, Visa, Diners Club, Domestic cards.
+
+> **Upgrading from 1.x?** Read [Upgrade from 1.x](#upgrade-from-1x) first. 2.0 is a breaking release.
 
 ## How It Works
 
@@ -21,38 +29,46 @@ cPay is a **redirect-based** payment gateway. Card details are never entered on 
      |                 |          (customer enters card on cPay)  |
      |                 |                    |                     |
      |                 |                    |<--- PUSH (T1) ------|
+     |                 |      (authorize session, place order)    |
      |                 |                    |---- 200 OK -------->|
      |<--------------------------- browser redirect --------------|
      |                 |                    |                     |
-     |--- callback --->|--- placeOrder ---->|                     |
-     |                 |<-- order created --|                     |
+     |--- callback --->|  (order_id is in the URL)                |
      |<-- confirmation-|                    |                     |
 ```
 
+The order is placed by the backend when cPay's notification arrives. It does not depend on the customer's browser returning to your storefront.
+
+## Requirements
+
+- Medusa `>= 2.13.0` (built and unit-tested with 2.13.0 and 2.23.1)
+- Node.js 20 or later
+- A cPay merchant account (merchant ID, merchant name, checksum key from your bank)
+
 ## Installation
 
-### Option A: Install via npm / yarn
-
 ```bash
-# npm
 npm install medusa-payment-cpay
-
-# yarn
-yarn add medusa-payment-cpay
 ```
 
-Then register the provider in `medusa-config.ts`:
+Register the plugin **and** the provider in `medusa-config.ts`. The plugin entry loads the webhook route and the subscriber. The provider entry is still necessary: Medusa does not register module providers of a plugin automatically.
 
 ```ts
 module.exports = defineConfig({
   // ...
+  plugins: [
+    {
+      resolve: "medusa-payment-cpay",
+      options: {},
+    },
+  ],
   modules: [
     {
       resolve: "@medusajs/medusa/payment",
       options: {
         providers: [
           {
-            resolve: "medusa-payment-cpay",
+            resolve: "medusa-payment-cpay/providers/cpay",
             id: "cpay",
             options: {
               merchantId: process.env.CPAY_MERCHANT_ID,
@@ -60,7 +76,9 @@ module.exports = defineConfig({
               checksumKey: process.env.CPAY_CHECKSUM_KEY,
               paymentUrl: process.env.CPAY_PAYMENT_URL,
               callbackBaseUrl: process.env.CPAY_CALLBACK_BASE_URL,
-              storefrontUrl: process.env.CPAY_STOREFRONT_URL,
+              // optional
+              checksumAlgorithm: process.env.CPAY_CHECKSUM_ALGORITHM, // "md5" (default) | "sha256"
+              isSimple: process.env.CPAY_IS_SIMPLE === "true",
             },
           },
         ],
@@ -70,90 +88,57 @@ module.exports = defineConfig({
 })
 ```
 
-You still need to add the **webhook route** manually (Medusa API routes must live in your project). Copy the webhook file into your project:
-
-```bash
-mkdir -p src/api/webhooks/cpay
-cp node_modules/medusa-payment-cpay/dist/webhook.js src/api/webhooks/cpay/route.ts
-```
-
-Or create `src/api/webhooks/cpay/route.ts` yourself using the reference in this package (see `src/webhook.ts`).
-
-### Option B: Copy files directly (no npm)
-
-Copy the `src/` files into your Medusa project:
-
-```
-your-medusa-project/src/
-  modules/cpay/
-    index.ts      <- src/provider.ts (rename to index.ts)
-    service.ts    <- src/service.ts
-    checksum.ts   <- src/checksum.ts
-    types.ts      <- src/types.ts
-  api/webhooks/cpay/
-    route.ts      <- src/webhook.ts (rename to route.ts)
-  subscribers/
-    cpay-auto-capture.ts  <- src/subscribers/cpay-auto-capture.ts  (new in v1.1.0)
-```
-
-Then register with a local path:
-
-```ts
-{
-  resolve: "./src/modules/cpay",
-  id: "cpay",
-  options: { ... }
-}
-```
-
-### Add body parser middleware
-
-cPay sends POST data as `application/x-www-form-urlencoded`. Add to your `src/api/middlewares.ts`:
-
-```ts
-import { defineMiddlewares } from "@medusajs/framework/http"
-import { urlencoded } from "express"
-
-export default defineMiddlewares({
-  routes: [
-    // ... your existing routes
-    {
-      matcher: "/webhooks/cpay",
-      method: ["POST"],
-      middlewares: [urlencoded({ extended: true })],
-    },
-  ],
-})
-```
-
 ### Environment variables
 
-```env
-# Required
+```bash
 CPAY_MERCHANT_ID=123456                    # PayToMerchant value (from bank)
 CPAY_MERCHANT_NAME=YourStoreName           # MerchantName (from bank)
 CPAY_CHECKSUM_KEY=TEST_PASS                # TEST_PASS for testing, production key from bank
-CPAY_CALLBACK_BASE_URL=https://api.example.com  # Your Medusa backend URL
-CPAY_STOREFRONT_URL=https://example.com          # Your storefront URL
-
-# Optional (defaults shown)
 CPAY_PAYMENT_URL=https://www.cpay.com.mk/client/Page/default.aspx?xml_id=/mk-MK/.loginToPay/.simple/
+CPAY_CALLBACK_BASE_URL=https://api.example.com  # Your Medusa backend URL
+CPAY_STOREFRONT_URL=https://example.com         # Your storefront URL
+
+# Optional
+CPAY_CHECKSUM_ALGORITHM=md5                # md5 (default) or sha256
+CPAY_IS_SIMPLE=false                       # true: send isSimple=true (specification v3.x)
 ```
+
+The webhook route cannot read provider options. It reads these variables directly from the environment:
+
+| Variable | Used for |
+|---|---|
+| `CPAY_CHECKSUM_KEY` | Validation of the ReturnCheckSum. Must be the provider's `checksumKey`. |
+| `CPAY_CHECKSUM_ALGORITHM` | Must be the provider's `checksumAlgorithm`. A mismatch is reported in the log as a configuration error. |
+| `CPAY_STOREFRONT_URL` | Browser redirect after payment. Falls back to the first entry of `STORE_CORS`. |
+
+Use the same environment variables for the provider options, as in the example above, so that the two cannot differ.
+
+cPay posts `application/x-www-form-urlencoded` data. Medusa parses it by default, so no middleware is necessary.
 
 ### Enable in Medusa Admin
 
 Go to **Settings > Regions > [Your Region] > Payment Providers** and enable **cpay**.
 
+### cPay specification versions
+
+| | v2.6.x (default) | v3.x (opt-in) |
+|---|---|---|
+| Checksum | MD5, `checksumAlgorithm: "md5"` | HMAC-SHA256, `checksumAlgorithm: "sha256"` |
+| `isSimple` parameter | not sent | `isSimple: true` |
+| Payment URL | the URL from your bank | `https://vpos.cpay.com.mk/mk-MK` (also `en-US`, `bg-BG`, `sq-AL`) |
+
+The SHA256 implementation matches the example in Appendix A of specification v3.5, but it was **not yet run against the cPay system**. Ask your bank which version your merchant account uses, and test with `TEST_PASS` before you go live.
+
 ## Storefront Integration
 
 See the `storefront/` directory for reference implementations:
 
-- **`cpay-payment-button.tsx`** -- Hidden form + redirect button
-- **`cpay-callback-page.tsx`** -- Callback handler after cPay redirect
+- **`cpay-payment-button.tsx`** — hidden form + redirect button
+- **`cpay-callback-page.tsx`** — callback handler after the cPay redirect
 
 ### Payment Button
 
-When cPay is selected, the payment button must create a hidden HTML form and submit it via POST. The form parameters come from `session.data.cpay_form_params`:
+When cPay is selected, the payment button must submit a hidden HTML form via POST. The form parameters come from `session.data.cpay_form_params`:
 
 ```tsx
 const activeSession = cart.payment_collection?.payment_sessions?.find(
@@ -174,6 +159,12 @@ if (isCPay(activeSession?.provider_id)) {
 }
 ```
 
+Initiate the session in the usual way. The provider sets the amount itself; the storefront sends no cPay data:
+
+```ts
+await sdk.store.payment.initiatePaymentSession(cart, { provider_id: "pp_cpay_cpay" })
+```
+
 ### Callback Page
 
 Create a route at `/payment/cpay/callback`. The webhook redirects the browser here with query params:
@@ -182,9 +173,14 @@ Create a route at `/payment/cpay/callback`. The webhook redirects the browser he
 |-------|-------|
 | `cpay_status` | `"success"` or `"fail"` |
 | `ref` | Details2 reference |
+| `order_id` | ID of the order that the webhook placed (success only) |
 | `error` | Error message (on failure) |
 
-On success, call your cart completion function (e.g., `placeOrder()`). On failure, show error with retry option.
+- `success` with `order_id`: the order exists. Clear the cart cookie and go to the confirmation page. **Do not complete the cart again.**
+- `success` without `order_id`: the payment is authorized, but the webhook could not place the order. Complete the cart from the storefront as a fallback.
+- `fail`: show the error with a retry option.
+
+Treat these query params as display hints only. They are not signed. Read the order from Medusa before you show a confirmation.
 
 ### Payment Info Map
 
@@ -200,96 +196,77 @@ export const paymentInfoMap = {
 export const isCPay = (providerId?: string) => providerId?.startsWith("pp_cpay")
 ```
 
-### `expected_amount` contract
+## Refunds
 
-When the storefront initiates a cPay session, it **must** stamp `session.data.expected_amount` equal to the current cart total (in the same minor-unit representation the payment module uses). The webhook's amount-tampering guard compares `expected_amount` to the `AmountToPay` echoed back by cPay — without it, the guard cannot function and every cPay payment will be refused.
+**`refundPayment` only records the refund in Medusa. It does not move money.**
 
-```ts
-await sdk.store.payment.initiatePaymentSession(cart, {
-  provider_id: "pp_cpay_cpay",
-  data: { expected_amount: cart.total },
-})
-```
+Make the refund in the cPay merchant portal (or through your bank) first, then record it in Medusa Admin. An automatic refund needs cPay's credit transaction (`TransactionType=004`), which requires a separate contract with the bank and is not implemented.
 
-This contract was optional in v1.0.x and is mandatory from v1.1.0 onward.
+## Capture
 
-## Advanced: Using exports
+cPay's default transaction is a one-step purchase: the card is charged at the gateway. Medusa only marks the payment as `authorized` when the cart is completed. The plugin's subscriber listens to `order.placed` and captures every `pp_cpay_*` payment of the order (a local state change, no call to cPay). Other providers are not touched.
 
-The package exports utilities for custom integrations:
+## Webhook Behaviour
 
-```ts
-// Default: ModuleProvider (for medusa-config.ts)
-import cpayProvider from "medusa-payment-cpay"
+A cPay response has no field that says if the payment succeeded. The only signal is which URL cPay calls (`PaymentOKURL` or `PaymentFailURL`). The webhook is strict for this reason. Do not remove these checks:
 
-// Checksum utilities (for custom webhook handlers)
-import { generateChecksum, validateReturnChecksum } from "medusa-payment-cpay/checksum"
+1. **ReturnCheckSum validation.** Every security-critical field must be in the signed header, every declared field must be in the body, and the lengths must match.
+2. **`status` must be `ok` or `fail`.** Any other value does nothing.
+3. **The session comes from signed data.** The session ID is read from `PaymentOKURL` in the signed body, not from the request query.
+4. **`expected_amount` must be present and equal to `AmountToPay`.**
+5. **`cPayPaymentRef` is required for success.** cPay generates it only when card data was submitted.
+6. **Success and failure cannot contradict each other** for the same `cPayPaymentRef`.
+7. **Repeated notifications are no-ops.** cPay repeats the PUSH (+15 s, +5 min, +1 h).
+8. **A failed session update gives a fail redirect,** never a success page.
+9. **POST only.** A GET handler would put checksum parameters into access logs.
 
-// Types
-import type { CPayOptions, CPaySessionData } from "medusa-payment-cpay"
-```
+When the customer may have been charged but the webhook cannot continue, it writes one log line that starts with `[cpay-deadletter]`. Set an alert on this text and reconcile these payments by hand with `Details2`, `cPayPaymentRef` and the amount.
+
+The order gets `cpay_details2`, `cpay_payment_ref`, `cpay_amount` and `cpay_authorized_at` in `order.metadata`. The full cPay response stays on the payment session (`data.cpay_response`).
 
 ## Checksum Algorithm
 
-Implements the MD5 checksum from cPay spec Appendix A:
-
 ```
 Header      = NN + ParamName1,ParamName2,..., + LLL1LLL2...LLLN
-InputString = Header + Value1 + Value2 + ... + ValueN + ChecksumAuthKey
-CheckSum    = MD5(UTF-8(InputString))   // 32-char uppercase hex
+
+md5:     CheckSum = MD5(UTF-8(Header + Values + ChecksumAuthKey))         // 32 chars, uppercase
+sha256:  CheckSum = HMAC-SHA256(key = ChecksumAuthKey, Header + Values)   // 64 chars, lowercase
 ```
 
 - **Request checksum**: merchant sends with payment request
 - **Return checksum**: cPay sends back (first two params swapped + cPayPaymentRef added)
-- **Validation is mandatory** -- without it, attackers could fake payments
 
-Unit tests verify against both official examples from the specification.
+The utilities are exported for custom integrations:
 
-## Security-Critical Webhook Behaviours
-
-The webhook is intentionally strict. Every guard below exists because a specific attack or money-loss scenario was found during security review. **Adopters must not remove or weaken any of these** — each one is the only line of defence for the scenario described.
-
-1. **3-identifier check on `status=ok`.** If cPay returns `status=ok` but any of `resource_id`, `Details2`, or `cPayPaymentRef` is missing, the webhook rejects the callback.
-   *Attack if removed:* The webhook authorises a payment with no way to correlate it back to a cart, producing "money taken, no order" states that are invisible to both merchant and customer.
-
-2. **`expected_amount` mandatory presence.** Sessions without a pre-stamped `expected_amount` are refused at webhook time.
-   *Attack if removed:* With a leaked checksum key, an attacker can authorise a 1 MKD charge for a 10,000 MKD cart because nothing anchors the expected amount before redirect.
-
-3. **`expected_amount === AmountToPay` match.** The amount echoed back by cPay must equal the amount the session was created with.
-   *Attack if removed:* An attacker replays or tampers with the return redirect to swap the amount, under-paying the cart while the order still completes.
-
-4. **Idempotency on `cPayPaymentRef`.** Duplicate PUSHes for the same payment reference are treated as no-ops.
-   *Attack if removed:* A replayed PUSH double-authorises the payment, corrupting order state and — depending on downstream logic — double-capturing funds.
-
-5. **`updatePaymentSession` failure → fail redirect (never success).** If persisting the authorised session fails, the customer is sent to the fail page.
-   *Attack if removed:* The customer sees a success screen and believes the order is placed, but the session is not persisted — a silent failure that causes refund disputes.
-
-6. **GET handler removed — POST-only.** The webhook endpoint only accepts POST. cPay's merchant configuration should set both the PUSH and browser-redirect URLs to POST.
-   *Attack if removed:* Checksum, `AmountToPay`, `cPayPaymentRef`, and other sensitive payment params leak into proxy, CDN, and server access logs via the query string — usable for offline checksum analysis or replay.
-
-## Auto-Capture Subscriber
-
-**Why it's needed.** cPay's default transaction type is **one-step purchase**: money is debited from the cardholder at the gateway as soon as the card is submitted. Medusa v2's `cart.complete()` workflow, however, only marks the payment as `authorized` — it never issues a capture. Without a subscriber, every successful cPay order sits in `payment_status=authorized` forever while the funds are already settled with the merchant. Reconciliation, refunds, and accounting all break.
-
-**What it does.** The subscriber listens to `order.placed` and calls `capturePayment` for any payment whose `provider_id` starts with `pp_cpay_`. It is a strict no-op for every other provider — COD, manual, and any future provider are untouched.
-
-**Where it lives.** The file ships in this package at `src/subscribers/cpay-auto-capture.ts`. Medusa v2 subscribers must live inside the adopter's own project, so copy it alongside the provider and webhook:
-
-```
-src/
-  modules/cpay/           # copied from this package
-  api/webhooks/cpay/
-    route.ts              # copied from this package
-  subscribers/
-    cpay-auto-capture.ts  # copied from this package  ← new in v1.1.0
+```ts
+import { generateChecksum, validateReturnChecksum } from "medusa-payment-cpay/lib/checksum"
+import type { CPayOptions, CPaySessionData } from "medusa-payment-cpay/lib/types"
 ```
 
-After copying, the subscriber is auto-loaded by Medusa on the next boot — no registration required.
+## Upgrade from 1.x
+
+2.0 is a Medusa plugin. 1.x was a provider package with files that you copied by hand.
+
+1. **Delete the copied files** from your project: `src/api/webhooks/cpay/route.ts` and `src/subscribers/cpay-auto-capture.ts`. If they stay, the route conflicts with the plugin's route and the subscriber runs two times. If you copied the provider (Option B of 1.x), delete `src/modules/cpay/` too.
+2. **Remove the `urlencoded` middleware** for `/webhooks/cpay` from `src/api/middlewares.ts`.
+3. **Change `medusa-config.ts`:** add the `plugins` entry, and change the provider `resolve` from `medusa-payment-cpay` (or `./src/modules/cpay`) to `medusa-payment-cpay/providers/cpay`. Keep `id: "cpay"`, so the provider ID stays `pp_cpay_cpay` and existing payments still resolve.
+4. **Update the storefront callback page:** when `order_id` is in the URL, go to the confirmation page and do not complete the cart again.
+5. **Stop sending `data.expected_amount`** when you initiate the session. The provider sets it.
+6. Imports changed: `medusa-payment-cpay/checksum` is now `medusa-payment-cpay/lib/checksum`. The package has no root export.
+
+Behaviour changes that you can notice:
+
+- `Country` is sent as an ISO 3166-1 numeric code (`807`), `Telephone` as digits only. A `Zip`, `Country` or `Telephone` value that does not fit the cPay format is not sent.
+- MKD and ALL amounts are rounded to a whole unit (cPay rejects other amounts). The original amount is kept in `session.data.raw_amount_before_rounding`.
+- Medusa's generic `/hooks/payment/cpay_cpay` route answers `not_supported`. Point cPay only at `/webhooks/cpay` (the provider builds these URLs).
+- Payment sessions that were started on 1.x and return after the upgrade are still found.
 
 ## Testing
 
 ```bash
-# Run checksum tests
-npm test
+npm test          # checksum, provider and webhook tests
+npm run typecheck
+npm run build     # medusa plugin:build
 ```
 
 1. Set `CPAY_CHECKSUM_KEY=TEST_PASS` for the testing period
@@ -303,35 +280,38 @@ npm test
 | Rule | Detail |
 |------|--------|
 | No iframes/popups | cPay form must open as full page redirect |
-| Currency | Only MKD (Macedonian Denar) |
-| Amount format | Multiplied by 100, last two digits always `00` |
+| Currency | MKD for banks in North Macedonia; ALL or EUR for banks in Albania |
+| Amount format | Multiplied by 100. For MKD and ALL the last two digits are always `00` |
 | Details2 | Unique per payment, max 10 chars alphanumeric |
 | PUSH notifications | Only on ports 80/443, valid SSL, static IP |
 | Domain restriction | After test period, only registered domain works |
-| HTTP Referer | Must be present (form POST handles this) |
 | Forbidden chars | `'` and `@@` trigger IP block by cPay |
-| ReturnCheckSum | **Must validate** -- prevents fake success callbacks |
+| ReturnCheckSum | **Must validate** — prevents fake success callbacks |
 
 ## File Structure
 
 ```
 medusa-payment-cpay/
-  package.json
-  tsconfig.json
-  jest.config.js
   src/
-    index.ts              # Main entry point + re-exports
-    provider.ts           # ModuleProvider registration
-    service.ts            # AbstractPaymentProvider implementation
-    checksum.ts           # MD5 checksum generation & validation
-    types.ts              # TypeScript types
-    webhook.ts            # Webhook route (copy to src/api/webhooks/cpay/route.ts)
-    __tests__/
-      checksum.test.ts    # 13 tests against spec examples
+    providers/cpay/
+      index.ts               # ModuleProvider registration
+      service.ts             # AbstractPaymentProvider implementation
+    api/webhooks/cpay/
+      route.ts               # POST /webhooks/cpay
+    subscribers/
+      cpay-auto-capture.ts   # Captures cPay payments on order.placed
+    lib/
+      checksum.ts            # Checksum generation & validation (MD5, SHA256)
+      types.ts               # TypeScript types
+  tests/                     # Checksum, provider and webhook tests
   storefront/
     cpay-payment-button.tsx  # Reference: redirect button
     cpay-callback-page.tsx   # Reference: callback page
 ```
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 
 ## License
 

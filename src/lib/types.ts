@@ -8,14 +8,21 @@ export interface CPayOptions {
   merchantId: string
   /** Merchant name registered with cPay */
   merchantName: string
-  /** MD5 checksum authentication key (TEST_PASS for testing) */
+  /** Checksum authentication key (TEST_PASS for testing) */
   checksumKey: string
   /** cPay payment page URL */
   paymentUrl: string
   /** Base URL of the Medusa backend (for webhook callbacks) */
   callbackBaseUrl: string
-  /** Base URL of the storefront (for browser redirect after payment) */
-  storefrontUrl: string
+  /**
+   * "md5" (default, specification v2.6.x) or "sha256" (specification v3.x).
+   * The webhook route reads the same value from CPAY_CHECKSUM_ALGORITHM.
+   */
+  checksumAlgorithm?: "md5" | "sha256"
+  /** Send `isSimple=true` (required by specification v3.x). Default: false. */
+  isSimple?: boolean
+  /** Not used by the provider. The webhook route reads CPAY_STOREFRONT_URL. */
+  storefrontUrl?: string
 }
 
 /**
@@ -63,6 +70,8 @@ export interface CPayRequestParams {
   PaymentFailURL: string
   CheckSumHeader: string
   CheckSum: string
+  /** Not part of the checksum */
+  isSimple?: string
   OriginalAmount?: string
   OriginalCurrency?: string
   Fee?: string
@@ -103,6 +112,16 @@ export interface CPaySessionData {
   expected_amount: string
   /** Payment status */
   status: "pending" | "authorized" | "captured" | "canceled" | "failed"
+  /** Cart total before rounding, when the amount was rounded to a whole unit */
+  raw_amount_before_rounding?: string
+  /** Set by the webhook when cPay reports the payment on PaymentFailURL */
+  cpay_failed?: boolean
+  /** cPay payment reference of the failed attempt (null: no card data was submitted) */
+  cpay_payment_ref_on_fail?: string | null
+  /** Full cPay response of the failed attempt */
+  cpay_fail_response?: Record<string, string>
+  /** Failure timestamp */
+  failed_at?: string
   /** Set by webhook after successful validation */
   cpay_authorized?: boolean
   /** cPay payment reference (set after cPay processes the payment) */
