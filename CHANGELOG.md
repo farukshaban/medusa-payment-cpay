@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.1 — 2026-12-02
 
 ### Security
 - `cPayPaymentRef` is used only when it is in the ReturnCheckSum. A reference that was added to a signed callback without one (a payment that the customer cancelled on the first cPay screen) is ignored.
