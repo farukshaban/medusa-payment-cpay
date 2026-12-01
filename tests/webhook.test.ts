@@ -188,6 +188,42 @@ describe("POST /webhooks/cpay", () => {
     expect(t.session.data).toMatchObject({ cpay_authorized: true, cpay_failed: false })
   })
 
+  test("ok is refused for every failed reference, not only the first", async () => {
+    const t = setup()
+    await t.call("fail", signedBody())
+    await t.call("fail", signedBody({ cPayPaymentRef: "777002" }))
+    expect(t.session.data.cpay_failed_refs).toEqual(["777001", "777002"])
+
+    const r = await t.call("ok", signedBody({ cPayPaymentRef: "777002" }))
+
+    expect(r.redirect.get("cpay_status")).toBe("fail")
+    expect(t.session.data.cpay_authorized).toBeUndefined()
+    expect(runWorkflow).not.toHaveBeenCalled()
+  })
+
+  test("a cPayPaymentRef that cPay did not sign is ignored", async () => {
+    const t = setup()
+    // A cancel on the first cPay screen: signed, but without cPayPaymentRef
+    const { cPayPaymentRef: _omit, ...cancel } = signedBody()
+    const fields = Object.entries(cancel).filter(([k]) => !k.startsWith("ReturnCheckSum"))
+    const { header, checksum } = generateChecksum(
+      fields.map(([name, value]) => ({ name, value })),
+      KEY
+    )
+    const forged = {
+      ...Object.fromEntries(fields),
+      ReturnCheckSumHeader: header,
+      ReturnCheckSum: checksum,
+      cPayPaymentRef: "999999",
+    }
+
+    const r = await t.call("ok", forged)
+
+    expect(r.redirect.get("cpay_status")).toBe("fail")
+    expect(t.session.data.cpay_authorized).toBeUndefined()
+    expect(runWorkflow).not.toHaveBeenCalled()
+  })
+
   test("fail does not overwrite an authorized payment", async () => {
     const t = setup()
     await t.call("ok", signedBody())

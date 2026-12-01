@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- `cPayPaymentRef` is used only when it is in the ReturnCheckSum. A reference that was added to a signed callback without one (a payment that the customer cancelled on the first cPay screen) is ignored.
+- Every failed payment reference of a session is kept (`cpay_failed_refs`), not only the first. A success callback for any of them is refused.
+
 ## 2.0.0 — 2026-11-30
 
 **Breaking release.** The package is now a Medusa plugin. See "Upgrade from 1.x" in the README.

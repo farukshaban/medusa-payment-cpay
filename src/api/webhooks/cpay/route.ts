@@ -3,6 +3,7 @@ import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { completeCartWorkflow } from "@medusajs/medusa/core-flows"
 import {
   parseChecksumAlgorithm,
+  parseChecksumHeader,
   validateReturnChecksum,
 } from "../../../lib/checksum"
 
@@ -34,7 +35,6 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
   try {
     const params = parseParams(req)
     const details2 = params.Details2
-    const cPayPaymentRef = params.cPayPaymentRef
     const amountToPay = params.AmountToPay
     const ref = details2 ?? (req.query?.ref as string | undefined)
     const status = req.query?.status as string | undefined
@@ -64,6 +64,17 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
       return fail("Invalid checksum")
     }
 
+    // Use the payment reference only when cPay signed it. When the customer
+    // cancels on the first cPay screen, cPayPaymentRef is not in the
+    // ReturnCheckSum, and the checksum does not cover body fields that its
+    // header does not name. A reference that someone added to such a body
+    // must not count as a payment.
+    const cPayPaymentRef = parseChecksumHeader(
+      params.ReturnCheckSumHeader
+    ).paramNames.includes("cPayPaymentRef")
+      ? params.cPayPaymentRef
+      : undefined
+
     // One grep-able line when a customer may have been charged but we cannot
     // continue. An admin can reconcile with Details2 + cPayRef + AmountToPay.
     const deadLetter = (reason: string) =>
@@ -84,7 +95,7 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     if (status === "fail") {
       // Best-effort bookkeeping: it must never change what the customer sees.
       try {
-        await recordFailure(paymentModule, params, deadLetter)
+        await recordFailure(paymentModule, params, cPayPaymentRef, deadLetter)
       } catch (err) {
         logger.warn(`[cPay webhook] Could not record failure for ${details2}: ${err}`)
       }
@@ -126,8 +137,11 @@ export async function POST(req: MedusaRequest, res: MedusaResponse) {
     }
 
     // A payment reference that cPay already reported on PaymentFailURL can
-    // never authorize.
-    if (session.data.cpay_payment_ref_on_fail === cPayPaymentRef) {
+    // never authorize. The body has no outcome field, so a signed failure
+    // body that is posted to the ok URL is otherwise a valid success. cPay
+    // sends the PUSH to PaymentFailURL before it redirects the browser, so
+    // the failure is recorded before the customer has that body.
+    if (failedRefsOf(session).includes(cPayPaymentRef)) {
       deadLetter(`session=${session.id} ok-after-fail-same-ref`)
       return fail("Payment was declined")
     }
@@ -249,6 +263,11 @@ async function findSession(paymentModule: any, params: Record<string, string>) {
   )
 }
 
+function failedRefsOf(session: any): string[] {
+  const refs = session?.data?.cpay_failed_refs
+  return Array.isArray(refs) ? refs : []
+}
+
 /**
  * Record on the session that cPay reported a failure. This tells a declined
  * card apart from a payment that had no callback at all, and it lets the ok
@@ -257,6 +276,7 @@ async function findSession(paymentModule: any, params: Record<string, string>) {
 async function recordFailure(
   paymentModule: any,
   params: Record<string, string>,
+  cPayPaymentRef: string | undefined,
   deadLetter: (reason: string) => void
 ) {
   const session = await findSession(paymentModule, params)
@@ -267,7 +287,11 @@ async function recordFailure(
     deadLetter(`session=${session.id} fail-after-authorized`)
     return
   }
-  if (session.data?.cpay_failed) return // repeated PUSH
+  // A session can have more than one failed attempt. Each reference is kept,
+  // so that none of them can authorize later.
+  const failedRefs = failedRefsOf(session)
+  const isNewFailedRef = !!cPayPaymentRef && !failedRefs.includes(cPayPaymentRef)
+  if (session.data?.cpay_failed && !isNewFailedRef) return // repeated PUSH
 
   await paymentModule.updatePaymentSession({
     id: session.id,
@@ -278,7 +302,8 @@ async function recordFailure(
       ...session.data,
       cpay_failed: true,
       cpay_fail_response: params,
-      cpay_payment_ref_on_fail: params.cPayPaymentRef || null,
+      cpay_payment_ref_on_fail: cPayPaymentRef || null,
+      cpay_failed_refs: isNewFailedRef ? [...failedRefs, cPayPaymentRef] : failedRefs,
       failed_at: new Date().toISOString(),
       status: "failed",
     },

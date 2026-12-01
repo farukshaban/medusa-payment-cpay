@@ -116,8 +116,10 @@ export interface CPaySessionData {
   raw_amount_before_rounding?: string
   /** Set by the webhook when cPay reports the payment on PaymentFailURL */
   cpay_failed?: boolean
-  /** cPay payment reference of the failed attempt (null: no card data was submitted) */
+  /** cPay payment reference of the last failed attempt (null: no card data was submitted) */
   cpay_payment_ref_on_fail?: string | null
+  /** Every payment reference that cPay reported as failed. None of them can authorize. */
+  cpay_failed_refs?: string[]
   /** Full cPay response of the failed attempt */
   cpay_fail_response?: Record<string, string>
   /** Failure timestamp */

@@ -285,6 +285,7 @@ class CPayProviderService extends AbstractPaymentProvider<CPayOptions> {
       canceled_at: null,
       cpay_failed: false,
       cpay_payment_ref_on_fail: null,
+      cpay_failed_refs: [],
       // Audit trail for reconciliation
       ...(wasRounded ? { raw_amount_before_rounding: String(amount) } : {}),
     }
